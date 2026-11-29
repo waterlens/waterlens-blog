@@ -1,0 +1,409 @@
+= xref:.[用分段前缀扫描加速有限状态机]
+:showtitle:
+:lang: zh-hans
+:stem: latexmath
+:source-highlighter: highlight.js
+
+在解析字节流、处理控制指令或跟踪状态演化时，有限状态机（FSM）是最常见的工具。标量代码里，一个状态机通常写成一个紧凑的查表循环：
+
+[source, c]
+----
+for (size_t i = 0; i < len; ++i) {
+    state = trans_table[state][in[i]];
+    out[i] = state;
+}
+----
+
+这段代码虽然短小，却有一条无法被乱序执行引擎绕过的长数据依赖链：第 stem:[i] 步查表的地址直接取决于第 stem:[i-1] 步查表的结果。即便转移表完全常驻 L1 数据缓存，每一次状态更新也必须串行等待上一次加载完成（在现代 x86-64 处理器上通常需要 4 到 5 个时钟周期的延迟），吞吐量被限制在每周期不足一个字节，宽达 512 位的 SIMD 向量执行单元只能空转。
+
+如果状态机的单步转移只包含同一、重置、置换这三类行为，且这些置换相互复合后产生的不同置换总数很少，我们就可以避开笨重的完整映射表复合，将状态转移压缩到单字节宽度，并利用 AVX-512 在单个寄存器内对 64 个输入字节同时执行**分段前缀扫描（Segmented Prefix Scan）**。
+
+== 通用幺半群归约为什么在宽向量下不够快
+
+打破状态机串行依赖的经典思路，是将“输入字节触发的状态转移”看作状态集 stem:[S] 到自身的函数 stem:[T_c : S \to S]。
+由于函数复合满足结合律，即先经过转移 stem:[f] 再经过转移 stem:[g] 等价于复合映射 stem:[(g \circ f)(s) = g(f(s))]，再配合恒等映射 stem:[\mathrm{id}(s) = s]，所有可能的状态转移映射就构成了一个**幺半群（Monoid）**。
+只要转移能表示为幺半群元素，一长串输入的逐字节状态演化就可以转化为 https://okmij.org/ftp/Algorithms/map-monoid-reduce.html#BM[幺半群上的并行前缀扫描（Prefix Scan）]。
+
+然而，直接在 SIMD 寄存器中以“通用映射表”作为幺半群元素，在工程上往往得不偿失：
+
+1. **数据膨胀严重**：要完整描述一个任意映射 stem:[f : S \to S]，必须存储一个长度为 stem:[|S|] 的数组 `+[f(0), f(1), ..., f(|S|-1)]+`。每读入 1 个字节，都要先把它膨胀成 stem:[|S|] 个字节的映射向量。
+2. **复合开销随状态数线性增长**：合并两个映射 stem:[f] 和 stem:[g] 时，需要对全部 stem:[|S|] 个状态通道执行向量洗牌查表（Shuffle），算出每个初始状态经过两步之后的去向。
+
+以 64 字节宽的 AVX-512 寄存器为例：如果状态机有 stem:[|S| = 8] 个状态，一个 512 位寄存器每次只能容纳 stem:[64 / 8 = 8] 个输入字节的转移表；如果状态数扩大到 stem:[|S| = 32] 或 stem:[64]，单个寄存器甚至只够容纳 1 到 2 个输入位置的映射表。每个倍增步都要对大块映射表做洗牌，并行度还没建立起来，算力就已经消耗在了维护映射表本身上。
+
+要想让一个 64 字节的 AVX-512 寄存器真正同时处理 64 个输入字节，每个输入字节的转移描述就必须控制在 1 个字节以内。这要求我们放弃“表示任意映射”的直接做法，转而提取状态转移本身的结构。
+
+== 压缩转移表示
+
+许多实际工程中的状态机，其单步转移并不会在状态集 stem:[S] 上产生杂乱无章的任意映射，而是只归结为同一、重置、置换三类行为：
+
+* **同一（Identity）**：状态维持不变，即 stem:[s \mapsto s]。
+* **重置（Reset）**：无论此前处于什么状态，直接跳转到某个固定的目标状态 stem:[r \in S]，即 stem:[s \mapsto r]。
+* **置换（Permutation）**：在状态集上做可逆的重排变换 stem:[a \in A]，即 stem:[s \mapsto \mathrm{apply}(a, s)]。任意两个置换连续执行后仍然是一个置换 stem:[a_2 \circ a_1 \in A]（“同一”正是其中的恒等置换 stem:[e \in A]）。只要这些基本置换相互复合后能够生成的不同置换总数 stem:[|A|] 很小，我们就能用几个比特为每个置换编号，并通过寄存器内查表直接完成复合。
+
+=== 以 2D 8 朝向旋转与翻转状态机为例
+
+为了使讨论更直观，考虑一个控制 2D 贴图或图块朝向的状态机。
+一个正方形图块在平面上有 8 种可能的朝向（4 种旋转角度 stem:[\times] 2 种镜像手性），我们用 3 比特整数 stem:[s \in \{0, 1, \dots, 7\}] 对状态编码：
+
+[stem]
+++++
+s = (f \ll 2) \mid r, \qquad f \in \{0, 1\},\quad r \in \{0, 1, 2, 3\}
+++++
+
+其中最高位 stem:[f] 表示是否处于水平翻转状态（stem:[0] 为正常，stem:[1] 为水平镜像），低两位 stem:[r] 表示在当前手性下逆时针旋转 stem:[90^\circ] 的次数（分别对应 stem:[0^\circ, 90^\circ, 180^\circ, 270^\circ]）。
+
+输入字节流中包含三类控制字符：
+
+1. **动作指令**：对当前朝向施加旋转或翻转。所有可能的变换动作恰好也只有 8 种，同样编码为 3 比特整数 stem:[a = (f_a \ll 2) \mid r_a \in \{0, \dots, 7\}]，语义为“若 stem:[f_a = 1] 则先做一次水平翻转，随后逆时针旋转 stem:[90^\circ \times r_a]”：
+** `0`（stem:[f_a=0, r_a=0]）：保持不变（所有非指令普通字符）；
+** `1`（`'R'`）、`2`（`'U'`）、`3`（`'L'`）：逆时针旋转 stem:[90^\circ]、stem:[180^\circ]、stem:[270^\circ]；
+** `4`（`'H'`）：水平翻转（stem:[f_a=1, r_a=0]）；
+** `5`（`'D'`）：主对角线翻转（水平翻转后再逆时针旋转 stem:[90^\circ]）；
+** `6`（`'V'`）：垂直翻转（水平翻转后再旋转 stem:[180^\circ]）；
+** `7`（`'A'`）：副对角线翻转（水平翻转后再逆时针旋转 stem:[270^\circ]）。
+2. **重置指令**：字符 `'0'` 到 `'7'`，无论当前朝向为何，直接将状态强制重置为对应的朝向 stem:[0 \dots 7]。
+3. **无关字符**：其余所有字节均保持状态不变（等价于动作 `0`）。
+
+当先后执行两个动作 stem:[a_1 = (f_1, r_1)] 与 stem:[a_2 = (f_2, r_2)] 时，如果第二个动作带有翻转（stem:[f_2 = 1]），它会把此前已经积累的逆时针旋转方向反转为顺时针（即 stem:[r_1] 变为 stem:[(4 - r_1) \bmod 4]），随后再叠加 stem:[r_2]。因此两个动作的合并规则为：
+
+[stem]
+++++
+f = f_1 \oplus f_2, \qquad
+r = \begin{cases}
+(r_1 + r_2) \bmod 4 & \text{若 } f_2 = 0 \\
+(4 - r_1 + r_2) \bmod 4 & \text{若 } f_2 = 1
+\end{cases}
+++++
+
+用 C 语言写出来只有寥寥数行：
+
+[source, c]
+----
+/* 先执行动作 a1，再执行动作 a2，返回合并后的动作 a2 o a1 */
+static inline uint8_t compose_action(uint8_t a1, uint8_t a2) {
+    uint8_t f1 = (a1 >> 2) & 1u, r1 = a1 & 3u;
+    uint8_t f2 = (a2 >> 2) & 1u, r2 = a2 & 3u;
+    uint8_t f = f1 ^ f2;
+    uint8_t r = ((f2 ? (4u - r1) : r1) + r2) & 3u;
+    return (uint8_t)((f << 2) | r);
+}
+----
+
+=== 区分“纯动作”与“重置后动作”的紧凑幺半群
+
+单个输入字节虽然要么是“动作”，要么是“重置”，但当我们把任意一段连续子串合并成一个整体时，这段子串内部可能既包含重置，又在最后一次重置之后紧跟着若干次动作。
+
+因此，任意一段输入区间的净效果都可以用三元组 stem:[(\mathrm{flag}, r, a)] 精确表示：
+
+* **纯动作区间** stem:[(0, -, a)]（stem:[\mathrm{flag} = 0]）：该区间内没有发生过任何重置，所有输入合并为一个累积动作 stem:[a \in A]。它的输出仍然依赖从左侧流入的初始状态 stem:[s_{\mathrm{in}}]，即 stem:[s_{\mathrm{out}} = \mathrm{apply}(a, s_{\mathrm{in}})]。
+* **含重置区间** stem:[(1, r, a)]（stem:[\mathrm{flag} = 1]）：该区间内至少发生过一次重置，其中 stem:[r \in S] 是区间内最后一次重置所指定的目标状态，而 stem:[a \in A] 是最后一次重置之后累积的动作（单个重置字符初始对应 stem:[(1, r, 0)]，即重置后跟恒等动作 `0`）。它已经切断了对左侧输入状态的依赖，无论流入什么状态，输出恒为 stem:[s_{\mathrm{out}} = \mathrm{apply}(a, r)]。
+
+将左区间 stem:[m_1 = (\mathrm{flag}_1, r_1, a_1)] 与紧随其后的右区间 stem:[m_2 = (\mathrm{flag}_2, r_2, a_2)] 合并时，规则非常直观：
+
+1. 如果右区间包含重置（stem:[\mathrm{flag}_2 = 1]），那么左区间做过的一切都会被右区间的重置彻底覆盖，结果直接等于右区间本身；
+2. 如果右区间只是纯动作（stem:[\mathrm{flag}_2 = 0]），那么左区间是否发生过重置、以及重置目标状态 stem:[r_1] 都原封不动地保留，只需把右区间的动作 stem:[a_2] 叠加到左区间的动作 stem:[a_1] 之上：
+
+[stem]
+++++
+(\mathrm{flag}_1, r_1, a_1) \diamond (\mathrm{flag}_2, r_2, a_2) =
+\begin{cases}
+(\mathrm{flag}_1,\; r_1,\; a_2 \circ a_1) & \text{若 } \mathrm{flag}_2 = 0 \\
+(1,\; r_2,\; a_2) & \text{若 } \mathrm{flag}_2 = 1
+\end{cases}
+++++
+
+这个三元组不仅满足结合律（单位元为纯恒等动作 stem:[(0, -, 0)]），而且只占用几个比特：1 比特的 `flag`、3 比特的 `r` 和 3 比特的 `a`，单个字节便足以容纳。
+
+=== 分段前缀扫描与延迟应用
+
+仔细审视上面的合并公式，可以发现两个关键的工程性质：
+
+首先，它天然等价于分段前缀扫描（Segmented Prefix Scan）。
+在合并公式中，每当右侧出现 stem:[\mathrm{flag}_2 = 1]，左侧累积的历史立刻被截断。如果我们把输入序列中所有带重置的位置（stem:[\mathrm{flag}_i = 1]）看作分段起点（Segment Head），那么：
+
+* 动作字段 stem:[a] 所做的，就是在每个分段内部独立执行以 stem:[\circ] 为算子的分段前缀扫描；
+* 重置目标字段 stem:[r] 在分段内部根本不参与运算：当 stem:[\mathrm{flag}_2 = 0] 时总是取左侧的 stem:[r_1]，也就是说，每个分段起点的重置目标 stem:[r] 只是沿着分段向右原样广播到整段。
+
+其次，把状态应用 stem:[\mathrm{apply}(a, r)] 推迟到扫描结束后的最后一步，有三点显著优势：
+
+1. **避免扫描途中的分支运算**：假设我们在遇到重置后立刻把动作作用到状态上（即不存 stem:[(1, r, a)]，而是提前算出具体状态 stem:[s = \mathrm{apply}(a, r)] 并存为 stem:[(1, s)]）。那么当右区间是纯动作 stem:[(0, a_2)] 时，合并运算就不得不根据左区间是“纯动作”（需计算动作复合 stem:[a_2 \circ a_1 : A \times A \to A]）还是“具体状态”（需计算状态应用 stem:[\mathrm{apply}(a_2, s_1) : A \times S \to S]）走两条不同的分支。一旦状态空间 stem:[|S|] 比动作集 stem:[|A|] 大（例如状态除了朝向还包含颜色或图层属性，令 stem:[|S| = 32] 而动作仍只有 stem:[|A| = 8] 种），状态应用表甚至无法放入单个 64 字节寄存器；而推迟应用后，扫描全程只需要唯一的一张 stem:[|A| \times |A|] 动作复合表。
+2. **解耦动作累积与重置目标传播**：在延迟表示下，动作 stem:[a] 的更新只依赖 stem:[(a_1, a_2, \mathrm{flag}_2)]，完全不依赖左区间的 stem:[\mathrm{flag}_1] 和 stem:[r_1]；重置目标 stem:[r] 的传播也完全不依赖动作 stem:[a]。两条流水线在 6 轮倍增中可以并行不悖地推进。
+3. **消除跨块串行依赖对扫描过程的阻塞**：当按 64 字节分块处理长数据流时，块内第一个重置点之前的通道（stem:[\mathrm{flag} = 0]）需要以“上一块的末尾状态 stem:[s_{\mathrm{init}}]”作为基础状态，而第一个重置点之后的通道（stem:[\mathrm{flag} = 1]）则以各自段首的重置目标 stem:[r] 作为基础状态。把 stem:[\mathrm{apply}] 推迟到最后一步后，块内的 6 轮分段前缀扫描完全不依赖上一块的末尾状态 stem:[s_{\mathrm{init}}]。处理器乱序执行引擎可以提前跨块重叠执行后续块的 6 轮倍增扫描，只有到块的最后一步求值：
++
+[stem]
+++++
+s_i = \mathrm{apply}\big(a_i,\; \mathrm{flag}_i ? r_i : s_{\mathrm{init}}\big)
+++++
++
+时才将 stem:[s_{\mathrm{init}}] 代入。这样一来，跨 64 字节块的循环携带依赖链（Loop-Carried Dependency）从 64 次串行查表缩短到了每 64 字节仅 1 次向量查表。
+
+== AVX-512 实现细节
+
+借助 AVX-512BW 与 AVX-512VBMI 扩展，一个 512 位的 `__m512i` 寄存器恰好可以作为 64 个独立的字节通道（Lane `0..63`），一次性装入 64 个连续输入字节并完成整个分段前缀扫描。
+
+=== 批量解码与 64 位分段屏障掩码
+
+在预处理阶段，我们构造一张 128 字节的 ASCII 查找表 `decode_lut[128]`，将每个输入字符映射为单字节描述符：
+
+* 最高位 `bit 7`（`0x80`）：是否为重置指令（`is_reset`）；
+* 中间三位 `bits 5..3`：重置目标状态 stem:[r \in \{0, \dots, 7\}]；
+* 最低三位 `bits 2..0`：初始动作编号 stem:[a \in \{0, \dots, 7\}]（纯重置指令在此处填恒等动作 `0`）。
+
+利用 AVX-512VBMI 的双寄存器查表指令 `vpermt2b`（`_mm512_maskz_permutex2var_epi8`），单条指令就能在 128 字节表中完成 64 个输入字节的批量解码；紧接着用 `vpmovb2m`（`_mm512_movepi8_mask`）提取每个字节的最高位，直接得到 64 位整数形式的重置掩码 `rst_mask`：
+
+[source, c]
+----
+__mmask64 is_ascii = ~_mm512_movepi8_mask(v_in);
+__m512i desc = _mm512_maskz_permutex2var_epi8(is_ascii, decode_lo, v_in, decode_hi);
+
+uint64_t rst_mask = (uint64_t)_mm512_movepi8_mask(desc);
+__m512i act       = _mm512_and_si512(desc, _mm512_set1_epi8(0x07));
+__m512i rst_state = _mm512_and_si512(_mm512_srli_epi16(desc, 3), _mm512_set1_epi8(0x07));
+----
+
+=== 64 路分段倍增（Hillis-Steele 扫描）
+
+得到 64 个通道的初始动作 `act`、初始重置目标 `rst_state` 以及 64 位重置掩码 `rst_mask` 后，我们需要按步长 stem:[d = 1, 2, 4, 8, 16, 32] 执行 6 轮倍增合并。
+
+在第 stem:[d] 轮倍增中，通道 stem:[i] 只有在满足以下两个条件时，才应该把通道 stem:[i - d] 的结果合并进来：
+
+1. 通道 stem:[i] 当前覆盖的区间内尚未遇到过重置（即当前累积的 `flag` 位为 `0`）；
+2. 通道索引满足 stem:[i \ge d]（不能越过 64 字节块的左边界去读取不存在的通道）。
+
+这里可以借助一个位运算技巧：在进入 6 轮倍增前，我们构造一个扫描屏障掩码 `uint64_t scan_flag = rst_mask | 1ULL;`，强制将第 0 号通道的标志位置为 1（把 64 字节块的左边界也视为一个分段起点）。
+随后在每一轮步长 stem:[d] 的倍增中：
+
+* 需要吸收左侧结果的活跃通道掩码就是简单的按位取反：`__mmask64 keep_prev = ~scan_flag;`。因为第 0 位初始为 `1`，经过前几轮倍增左移或运算后，`scan_flag` 的低 stem:[d] 位（对应 stem:[i < d]）必定已经全部变成了 `1`，取反后自然为 `0`，无需在每轮额外与 `(~0ULL << d)` 相与。
+* 每轮末尾更新分段标志时，按照合并公式 stem:[\mathrm{flag}'_i = \mathrm{flag}_i \lor \mathrm{flag}_{i - d}]，64 个通道的标志更新只需一条 64 位标量移位或指令：`scan_flag |= (scan_flag << d);`。
+
+=== 动作合并的向量化实现
+
+在每一轮倍增中，我们先用 `vpermb`（`_mm512_permutexvar_epi8(shift_vec, act)`）将动作向量向右平移 stem:[d] 个字节通道，得到左侧动作 `act_prev`。接下来如何将 `act_prev` 与当前动作 `act` 合并？
+
+==== 通用情况下的 64 字节查表合并
+
+对于 8 朝向旋转/翻转状态机，`act_prev` 和 `act` 都是 3 比特整数（取值 `0..7`）。将两者拼成一个 6 比特的组合索引：
+
+[stem]
+++++
+\mathrm{idx} = (\mathrm{act} \ll 3) \mid \mathrm{act\_prev} \;\in\; \{0, 1, \dots, 63\}
+++++
+
+因为组合总数只有 stem:[8 \times 8 = 64] 种，预先计算好的动作复合表 `compose_lut[64]` 正好可以放入单个 AVX-512 寄存器。
+AVX-512VBMI 的 `vpermb` 指令（`_mm512_mask_permutexvar_epi8`）正是以每个字节的低 6 位为索引，在 64 字节寄存器表中做 64 路并行查表。配合掩码 `keep_prev`，单步动作合并只需 3 条向量指令：
+
+[source, c]
+----
+__m512i act_prev = _mm512_permutexvar_epi8(shift_vec, act);
+__m512i pair_idx = _mm512_or_si512(_mm512_slli_epi16(act, 3), act_prev);
+act = _mm512_mask_permutexvar_epi8(act, keep_prev, pair_idx, compose_lut);
+----
+
+==== 退化为简单模加的特例
+
+如果状态机中的动作集合没有翻转、只有 4 种纯旋转（或者更一般地，动作复合等价于模 stem:[M] 加法，例如循环计数器步进），那么动作合并就满足交换律与加法结合律：
+
+[stem]
+++++
+a_2 \circ a_1 = (a_1 + a_2) \bmod 4
+++++
+
+在这种特例下，我们甚至不需要拼装 6 位索引和查 `compose_lut` 表，每一轮倍增中的动作合并直接简化为单条带掩码的字节加法指令（`vpaddb`）：
+
+[source, c]
+----
+__m512i act_prev = _mm512_permutexvar_epi8(shift_vec, act);
+act = _mm512_mask_add_epi8(act, keep_prev, act_prev, act);
+----
+
+此外，6 轮倍增最多将 64 个处于 `0..3` 范围内的数相加（最大和为 stem:[64 \times 3 = 192 \le 255]），根本不会在 6 轮中途溢出或影响低 2 位的值。因此 6 轮扫描期间完全不需要取模，只要在最后一步与基础状态相加后再统一做一次按位与 `& 3` 即可。
+
+=== 重置目标传播与跨块流式衔接
+
+在推进动作扫描的同时，重置目标向量 `rst_state` 也复用同一个掩码 `keep_prev` 和同一个平移索引向量 `shift_vec`，在每一轮倍增中用一条掩码 `vpermb` 向右复制：
+
+[source, c]
+----
+rst_state = _mm512_mask_permutexvar_epi8(rst_state, keep_prev, shift_vec, rst_state);
+----
+
+6 轮倍增结束后，凡是经历过块内重置的通道，其 `rst_state` 都已经填好了所属分段起点的重置目标状态，而 `act` 则填好了从该分段起点累积到当前位置的复合动作。
+
+剩下的唯一问题是跨块流式衔接：在当前 64 字节块内第一个重置点之前的所有通道（若本块完全没有重置，则是全部 64 个通道），它们在块内没有分段起点，其基础状态应该取自上一个 64 字节块最后一个通道的输出状态 `v_s_init`。
+
+如何无分支地找出“第一个重置点之前的所有通道”对应的 64 位掩码？可以利用一条经典的位操作恒等式：
+
+[source, c]
+----
+__mmask64 no_rst_prefix = (__mmask64)((~rst_mask) & (rst_mask - 1ULL));
+----
+
+* 当 `rst_mask != 0` 且最低位的 `1` 位于第 stem:[k] 位时，`rst_mask - 1` 的第 `0..k-1` 位全为 `1`、第 stem:[k] 位为 `0`，与 `~rst_mask` 相与后，恰好只保留第 `0..k-1` 位的 `1`；
+* 当 `rst_mask == 0`（全块无重置）时，`rst_mask - 1` 下溢为全 `1`（`0xFFFFFFFFFFFFFFFFULL`），与 `~rst_mask` 相与后仍然得到全 `1`。
+
+计算出 `no_rst_prefix` 掩码后，用 `_mm512_mask_mov_epi8` 将上一块传入的广播状态向量 `v_s_init` 填入前缀通道，再查一次 64 字节的状态应用表 `apply_lut`，即可一次性算出全部 64 个位置的最终状态 `out_state`。最后，直接用 `vpermb` 将 `out_state` 的第 63 号通道广播给 `v_s_init`，供下一个 64 字节块使用，全程无需将状态写回标量寄存器：
+
+[source, c]
+----
+__mmask64 no_rst_prefix = (__mmask64)((~rst_mask) & (rst_mask - 1ULL));
+__m512i act_hi    = _mm512_slli_epi16(act, 3);
+__m512i base      = _mm512_mask_mov_epi8(rst_state, no_rst_prefix, v_s_init);
+__m512i apply_idx = _mm512_or_si512(act_hi, base);
+__m512i out_state = _mm512_permutexvar_epi8(apply_idx, apply_lut);
+
+_mm512_storeu_si512((__m512i *)(out + i), out_state);
+
+/* 将当前块末尾（第 63 号通道）的状态广播为下一块的初始状态向量 */
+v_s_init = _mm512_permutexvar_epi8(_mm512_set1_epi8(63), out_state);
+----
+
+=== 完整代码示例
+
+下面给出包含查找表初始化与分段前缀扫描主循环的完整 C99 实现：
+
+[source, c]
+----
+#include <immintrin.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+/* 先执行动作 a1，再执行动作 a2，返回复合动作 a2 o a1 */
+static inline uint8_t compose_action(uint8_t a1, uint8_t a2) {
+    uint8_t f1 = (a1 >> 2) & 1u, r1 = a1 & 3u;
+    uint8_t f2 = (a2 >> 2) & 1u, r2 = a2 & 3u;
+    uint8_t f = f1 ^ f2;
+    uint8_t r = ((f2 ? (4u - r1) : r1) + r2) & 3u;
+    return (uint8_t)((f << 2) | r);
+}
+
+/* 将累积动作 a 作用在基础状态 s_base 上 */
+static inline uint8_t apply_action(uint8_t s_base, uint8_t a) {
+    return compose_action(s_base, a);
+}
+
+typedef struct {
+    uint8_t scalar_trans[8][256];
+    uint8_t decode_lut[128];
+    uint8_t compose_lut[64];
+    uint8_t apply_lut[64];
+} fsm_tables_t;
+
+void init_fsm_tables(fsm_tables_t *t) {
+    memset(t, 0, sizeof(*t));
+
+    /* 1. 128 字节输入描述符表：bit 7 为重置标志，bits 5..3 为重置状态，bits 2..0 为动作 */
+    for (int r = 0; r < 8; ++r) {
+        t->decode_lut['0' + r] = (uint8_t)(0x80u | ((unsigned)r << 3));
+    }
+    t->decode_lut['R'] = 1;
+    t->decode_lut['U'] = 2;
+    t->decode_lut['L'] = 3;
+    t->decode_lut['H'] = 4;
+    t->decode_lut['D'] = 5;
+    t->decode_lut['V'] = 6;
+    t->decode_lut['A'] = 7;
+
+    /* 2. 标量 8 x 256 状态转移表（用于尾部不足 64 字节的处理） */
+    for (uint8_t s = 0; s < 8; ++s) {
+        for (int c = 0; c < 256; ++c) {
+            uint8_t desc = (c < 128) ? t->decode_lut[c] : 0;
+            if (desc & 0x80u) {
+                t->scalar_trans[s][c] = apply_action((desc >> 3) & 7u, desc & 7u);
+            } else {
+                t->scalar_trans[s][c] = apply_action(s, desc & 7u);
+            }
+        }
+    }
+
+    /* 3. 64 字节动作复合表与状态应用表：索引为 (curr << 3) | prev */
+    for (uint8_t prev = 0; prev < 8; ++prev) {
+        for (uint8_t curr = 0; curr < 8; ++curr) {
+            uint8_t idx = (uint8_t)((curr << 3) | prev);
+            t->compose_lut[idx] = compose_action(prev, curr);
+            t->apply_lut[idx]   = apply_action(prev, curr);
+        }
+    }
+}
+
+static inline __m512i make_shift_right_idx(int d) {
+    uint8_t idx[64];
+    for (int i = 0; i < 64; ++i) {
+        idx[i] = (uint8_t)((i >= d) ? (i - d) : 0);
+    }
+    return _mm512_loadu_si512((const __m512i *)idx);
+}
+
+/* 使用 AVX-512 分段前缀扫描计算状态序列 */
+uint8_t fsm_avx512_scan(const uint8_t * restrict in,
+                        uint8_t * restrict out,
+                        size_t len,
+                        uint8_t s_init,
+                        const fsm_tables_t * restrict t) {
+    const __m512i decode_lo   = _mm512_loadu_si512((const __m512i *)&t->decode_lut[0]);
+    const __m512i decode_hi   = _mm512_loadu_si512((const __m512i *)&t->decode_lut[64]);
+    const __m512i compose_lut = _mm512_loadu_si512((const __m512i *)t->compose_lut);
+    const __m512i apply_lut   = _mm512_loadu_si512((const __m512i *)t->apply_lut);
+
+    const __m512i shift_1  = make_shift_right_idx(1);
+    const __m512i shift_2  = make_shift_right_idx(2);
+    const __m512i shift_4  = make_shift_right_idx(4);
+    const __m512i shift_8  = make_shift_right_idx(8);
+    const __m512i shift_16 = make_shift_right_idx(16);
+    const __m512i shift_32 = make_shift_right_idx(32);
+
+    const __m512i mask_07  = _mm512_set1_epi8(0x07);
+    const __m512i bcast_63 = _mm512_set1_epi8(63);
+
+    __m512i v_s_init = _mm512_set1_epi8((char)s_init);
+
+    size_t i = 0;
+    for (; i + 64 <= len; i += 64) {
+        __m512i v_in = _mm512_loadu_si512((const __m512i *)(in + i));
+
+        __mmask64 is_ascii = ~_mm512_movepi8_mask(v_in);
+        __m512i desc = _mm512_maskz_permutex2var_epi8(is_ascii, decode_lo, v_in, decode_hi);
+
+        uint64_t rst_mask = (uint64_t)_mm512_movepi8_mask(desc);
+        __m512i act       = _mm512_and_si512(desc, mask_07);
+        __m512i rst_state = _mm512_and_si512(_mm512_srli_epi16(desc, 3), mask_07);
+
+        uint64_t scan_flag = rst_mask | 1ULL;
+
+#define SCAN_STEP(shift_vec, d) do { \
+            __mmask64 keep_prev = (__mmask64)(~scan_flag); \
+            __m512i act_prev = _mm512_permutexvar_epi8((shift_vec), act); \
+            __m512i pair_idx = _mm512_or_si512(_mm512_slli_epi16(act, 3), act_prev); \
+            act = _mm512_mask_permutexvar_epi8(act, keep_prev, pair_idx, compose_lut); \
+            rst_state = _mm512_mask_permutexvar_epi8(rst_state, keep_prev, (shift_vec), rst_state); \
+            scan_flag |= (scan_flag << (d)); \
+        } while (0)
+
+        SCAN_STEP(shift_1,  1);
+        SCAN_STEP(shift_2,  2);
+        SCAN_STEP(shift_4,  4);
+        SCAN_STEP(shift_8,  8);
+        SCAN_STEP(shift_16, 16);
+        SCAN_STEP(shift_32, 32);
+
+#undef SCAN_STEP
+
+        __mmask64 no_rst_prefix = (__mmask64)((~rst_mask) & (rst_mask - 1ULL));
+        __m512i act_hi    = _mm512_slli_epi16(act, 3);
+        __m512i base      = _mm512_mask_mov_epi8(rst_state, no_rst_prefix, v_s_init);
+        __m512i apply_idx = _mm512_or_si512(act_hi, base);
+        __m512i out_state = _mm512_permutexvar_epi8(apply_idx, apply_lut);
+
+        _mm512_storeu_si512((__m512i *)(out + i), out_state);
+        v_s_init = _mm512_permutexvar_epi8(bcast_63, out_state);
+    }
+
+    s_init = (uint8_t)(_mm512_cvtsi512_si32(v_s_init) & 0xFF);
+    for (; i < len; ++i) {
+        s_init = t->scalar_trans[s_init][in[i]];
+        out[i] = s_init;
+    }
+    return s_init;
+}
+----
