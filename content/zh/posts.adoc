@@ -11,6 +11,7 @@
 == 所有文章
 
 [.centered]
+* xref:/zh/posts/future-of-compilers.html[译：智能时代的编译器未来]
 * xref:/zh/posts/rapid-objects-access.html[QxQ 中的视图与快速对象访问]
 * xref:/zh/posts/segmented-prefix-scan-fsm.html[用分段前缀扫描加速有限状态机]
 * xref:/zh/posts/simd-byte-set-check.html[使用 SIMD 指令批量检测位于集合中的字节]
